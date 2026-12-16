@@ -49,18 +49,23 @@ const servicos = [
   },
   {
     id: "secretaria",
-    nome: "Secretaria Virtual",
-    descricao: "Páginas de login e servidores aluno/professor.facha.edu.br",
+    nome: "Secretaria Virtual – professor",
+    descricao: "Página de login e servidor professor.facha.edu.br",
     run: async () => {
-      let ms = await http("https://facha.edu.br/login-professor", { contem: "professor.facha.edu.br" });
-      // os servidores da secretaria respondem? (qualquer resposta < 500 conta)
-      for (const host of ["https://professor.facha.edu.br/", "https://aluno.facha.edu.br/"]) {
-        const t0 = Date.now();
-        const r = await fetch(host, { redirect: "follow", signal: AbortSignal.timeout(TIMEOUT) });
-        if (r.status >= 500) throw new Error(`${new URL(host).host} HTTP ${r.status}`);
-        ms += Date.now() - t0;
-      }
-      return ms;
+      const ms = await http("https://facha.edu.br/login-professor", { contem: "professor.facha.edu.br" });
+      return ms + (await http("https://professor.facha.edu.br/"));
+    },
+  },
+  {
+    id: "secretaria-aluno",
+    nome: "Secretaria Virtual – aluno",
+    descricao: "Servidor aluno.facha.edu.br",
+    run: async () => {
+      // o formulário de login posta aqui; qualquer resposta < 500 conta
+      const t0 = Date.now();
+      const r = await fetch("https://aluno.facha.edu.br/", { redirect: "follow", signal: AbortSignal.timeout(TIMEOUT) });
+      if (r.status >= 500) throw new Error(`HTTP ${r.status}`);
+      return Date.now() - t0;
     },
   },
   {
@@ -68,6 +73,7 @@ const servicos = [
     nome: "Secretaria Virtual (logada)",
     descricao: "Entra com o login de professor e abre a área logada",
     precisa: ["SVP_LOGIN", "SVP_SENHA"],
+    depende: "secretaria", // se o servidor do professor caiu, nem tenta logar
     run: () =>
       comNavegador(async (page) => {
         await page.goto("https://facha.edu.br/login-professor");
@@ -96,28 +102,40 @@ const servicos = [
   {
     id: "brightspace-logado",
     nome: "Brightspace (logado)",
-    descricao: "Faz login com uma conta de teste e abre a página inicial",
+    descricao: "Entra com o e-mail institucional e abre a página inicial",
     precisa: ["BS_LOGIN", "BS_SENHA"],
+    depende: "brightspace",
     run: () =>
       comNavegador(async (page) => {
         await page.goto("https://facha.brightspace.com/d2l/login");
-        // Formulário padrão do Brightspace (D2L). Se usar login Microsoft/Google, ajustar aqui.
-        await page.fill("#userName", env.BS_LOGIN);
-        await page.fill("#password", env.BS_SENHA);
-        await Promise.all([
-          page.waitForURL(/\/d2l\/home/, { timeout: TIMEOUT }),
-          page.keyboard.press("Enter"),
+        // O Brightspace da Facha usa o e-mail institucional (login único, provavelmente Microsoft).
+        await page.getByText(/Entre com seu email/i).first().click();
+        await page.waitForURL((u) => !u.hostname.endsWith("brightspace.com"), { timeout: TIMEOUT });
+        // Tela da Microsoft: e-mail -> Avançar -> senha -> Entrar -> "Continuar conectado?"
+        await page.fill('input[type="email"]', env.BS_LOGIN);
+        await page.click('input[type="submit"]');
+        await page.fill('input[type="password"]', env.BS_SENHA);
+        await page.click('input[type="submit"]');
+        const manter = page.locator("#idBtn_Back"); // "Não" em "Continuar conectado?"
+        await Promise.race([
+          page.waitForURL(/brightspace\.com\/d2l\/home/, { timeout: TIMEOUT }),
+          manter.waitFor({ timeout: TIMEOUT }).then(() => manter.click()),
         ]);
+        await page.waitForURL(/brightspace\.com\/d2l\/home/, { timeout: TIMEOUT });
       }),
   },
 ];
 
 // ---------- execução ----------
 
-async function verificar(s) {
+async function verificar(s, anteriores) {
   const faltando = (s.precisa || []).filter((v) => !env[v]);
   if (faltando.length) {
     return { status: "sem-dados", erro: `configure ${faltando.join(", ")}` };
+  }
+  const base = s.depende && anteriores[s.depende];
+  if (base?.status === "fora") {
+    return { status: "fora", erro: "não testado: o servidor está fora do ar" };
   }
   let ultimoErro;
   for (let tentativa = 1; tentativa <= 2; tentativa++) {
@@ -140,9 +158,15 @@ async function lerJson(caminho, padrao) {
 }
 
 const agora = new Date().toISOString();
-const resultados = await Promise.all(
-  servicos.map(async (s) => ({ id: s.id, nome: s.nome, descricao: s.descricao, ...(await verificar(s)) })),
-);
+// 1º as verificações simples (em paralelo); depois os logins, que dependem delas
+const porId = {};
+const rodar = async (lista) => {
+  const r = await Promise.all(lista.map((s) => verificar(s, porId)));
+  lista.forEach((s, i) => (porId[s.id] = { id: s.id, nome: s.nome, descricao: s.descricao, ...r[i] }));
+};
+await rodar(servicos.filter((s) => !s.depende));
+await rodar(servicos.filter((s) => s.depende));
+const resultados = servicos.map((s) => porId[s.id]);
 
 const status = { verificadoEm: agora, servicos: resultados };
 await writeFile("docs/status.json", JSON.stringify(status, null, 2) + "\n");
