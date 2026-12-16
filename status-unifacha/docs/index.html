@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status · Unifacha</title>
+<meta name="description" content="Situação em tempo real do site, da Secretaria Virtual e do Brightspace da Unifacha.">
+<style>
+  :root{
+    --bg:#f6f5f2; --card:#fff; --ink:#1c1c1c; --muted:#6b6b6b; --line:#e4e2dd;
+    --ok:#1f8a4c; --lento:#c98a00; --fora:#c62828; --sem:#b8b6b0;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#141414; --card:#1d1d1d; --ink:#eee; --muted:#9a9a9a; --line:#2c2c2c; --sem:#4a4a4a; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  main{max-width:760px;margin:0 auto;padding:48px 20px 64px}
+  header h1{font-size:1rem;letter-spacing:.08em;text-transform:uppercase;color:var(--muted);margin:0 0 20px;font-weight:600}
+  .resumo{border-radius:10px;padding:22px 24px;color:#fff;font-size:1.35rem;font-weight:600;background:var(--sem)}
+  .resumo.ok{background:var(--ok)} .resumo.lento{background:var(--lento)} .resumo.fora{background:var(--fora)}
+  .resumo small{display:block;font-size:.85rem;font-weight:400;opacity:.9;margin-top:4px}
+  .aviso{margin-top:12px;padding:12px 16px;border:1px solid var(--lento);border-radius:8px;font-size:.9rem;display:none}
+  ul{list-style:none;margin:28px 0 0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:10px}
+  li{padding:18px 22px;border-top:1px solid var(--line)}
+  li:first-child{border-top:0}
+  .linha{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+  .nome{font-weight:600}
+  .desc{color:var(--muted);font-size:.85rem}
+  .estado{font-size:.9rem;font-weight:600;white-space:nowrap}
+  .estado.ok{color:var(--ok)} .estado.lento{color:var(--lento)} .estado.fora{color:var(--fora)} .estado.sem-dados{color:var(--muted)}
+  .barras{display:flex;gap:2px;height:28px;margin-top:12px}
+  .barras i{flex:1;border-radius:2px;background:var(--sem)}
+  .barras i.ok{background:var(--ok)} .barras i.lento{background:var(--lento)} .barras i.fora{background:var(--fora)}
+  .eixo{display:flex;justify-content:space-between;color:var(--muted);font-size:.75rem;margin-top:4px}
+  .erro{color:var(--fora);font-size:.8rem;margin-top:6px;font-family:ui-monospace,monospace}
+  footer{margin-top:28px;color:var(--muted);font-size:.8rem}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Status · Unifacha</h1></header>
+
+  <div id="resumo" class="resumo">Carregando…</div>
+  <div id="aviso" class="aviso">O monitor não envia dados há mais de 20 minutos. As informações abaixo podem estar desatualizadas.</div>
+
+  <ul id="lista"></ul>
+
+  <footer>
+    Verificado de fora da rede da instituição, a cada 5 minutos aproximadamente.<br>
+    Cada barra é uma verificação; as mais recentes ficam à direita. A página se atualiza sozinha.
+  </footer>
+</main>
+
+<script>
+const NOMES = { ok: "Operando", lento: "Lento", fora: "Fora do ar", "sem-dados": "Não configurado" };
+const BARRAS = 72; // ~6 horas
+
+const fmt = (iso) => new Date(iso).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+const relativo = (iso) => {
+  const min = Math.round((Date.now() - new Date(iso)) / 60000);
+  return min < 1 ? "agora há pouco" : min === 1 ? "há 1 minuto" : `há ${min} minutos`;
+};
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;" }[c]));
+
+async function carregar(){
+  const nocache = "?t=" + Date.now();
+  const [status, hist] = await Promise.all([
+    fetch("status.json" + nocache).then(r => r.json()),
+    fetch("history.json" + nocache).then(r => r.json()).catch(() => []),
+  ]);
+
+  if (!status.servicos.length) {
+    document.getElementById("resumo").textContent = "Aguardando a primeira verificação…";
+    return;
+  }
+  const ativos = status.servicos.filter(s => s.status !== "sem-dados");
+  const pior = ativos.some(s => s.status === "fora") ? "fora" : ativos.some(s => s.status === "lento") ? "lento" : "ok";
+  const resumo = document.getElementById("resumo");
+  resumo.className = "resumo " + pior;
+  const foraNomes = ativos.filter(s => s.status === "fora").map(s => s.nome);
+  resumo.innerHTML =
+    (pior === "ok" ? "Todos os serviços estão operando"
+      : pior === "lento" ? "Alguns serviços estão lentos"
+      : `Fora do ar: ${esc(foraNomes.join(", "))}`)
+    + `<small>Última verificação ${relativo(status.verificadoEm)} (${fmt(status.verificadoEm)})</small>`;
+
+  document.getElementById("aviso").style.display =
+    Date.now() - new Date(status.verificadoEm) > 20 * 60000 ? "block" : "none";
+
+  const recentes = hist.slice(-BARRAS);
+  const inicio = recentes[0]?.t;
+  document.getElementById("lista").innerHTML = status.servicos.map(s => {
+    const pontos = Array.from({ length: BARRAS }, (_, i) => {
+      const h = recentes[i - (BARRAS - recentes.length)];
+      const st = h?.r?.[s.id] || "";
+      return `<i class="${st}" title="${h ? fmt(h.t) + " · " + (NOMES[st] || "sem dados") : "sem dados"}"></i>`;
+    }).join("");
+    const validos = recentes.map(h => h.r[s.id]).filter(x => x && x !== "sem-dados");
+    const up = validos.length ? (100 * validos.filter(x => x !== "fora").length / validos.length).toFixed(1) + "% no ar" : "";
+    return `<li>
+      <div class="linha">
+        <div><div class="nome">${esc(s.nome)}</div><div class="desc">${esc(s.descricao)}</div></div>
+        <div class="estado ${s.status}">${NOMES[s.status] || s.status}${s.ms ? ` · ${(s.ms/1000).toFixed(1)} s` : ""}</div>
+      </div>
+      <div class="barras">${pontos}</div>
+      <div class="eixo"><span>${inicio ? fmt(inicio) : ""}</span><span>${up}</span><span>agora</span></div>
+      ${s.status === "fora" && s.erro ? `<div class="erro">${esc(s.erro)}</div>` : ""}
+    </li>`;
+  }).join("");
+}
+
+carregar().catch(() => { document.getElementById("resumo").textContent = "Não foi possível carregar os dados do monitor."; });
+setInterval(() => carregar().catch(() => {}), 60000);
+</script>
+</body>
+</html>
